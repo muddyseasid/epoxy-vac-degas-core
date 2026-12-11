@@ -33,6 +33,7 @@ class PipelineConfig:
     db_path: str = ":memory:"
     num_shards: int = 4
     default_formulation_rev: str = "epx-v1"
+    min_release_samples: int = 8
 
     @classmethod
     def from_defaults_file(cls, path: Path, db_path: str = ":memory:") -> "PipelineConfig":
@@ -42,6 +43,7 @@ class PipelineConfig:
             db_path=db_path,
             num_shards=int(raw.get("num_shards", 4)),
             default_formulation_rev=str(raw.get("default_formulation_rev", "epx-v1")),
+            min_release_samples=int(raw.get("min_release_samples", 8)),
         )
 
 
@@ -55,7 +57,10 @@ class VacuumDegasPipeline:
         self.reducer = PottingShardSumService(ReducerConfig())
         self.grad = DegasGradStepService(GradStepConfig())
         self.drift = PinholeDriftFenceService(
-            DriftFenceConfig(default_formulation_rev=self._config.default_formulation_rev)
+            DriftFenceConfig(
+                default_formulation_rev=self._config.default_formulation_rev,
+                min_release_samples=self._config.min_release_samples,
+            )
         )
         self.ledger = ResinEpochDbService(LedgerConfig(db_path=self._config.db_path))
         self.probe = DegasParityProbeService(num_shards=self._config.num_shards)
@@ -114,7 +119,14 @@ class VacuumDegasPipeline:
         cutoff_ts_ms: Optional[int] = None,
         formulation_rev: Optional[str] = None,
     ) -> Dict[str, object]:
-        """Ingest, normalize, reduce, drift-fence, step gradients, and persist epoch."""
+        """Ingest, normalize, reduce, drift-fence, step gradients, and persist epoch.
+
+        Alarmed (leaking) bays are detected *before* the fit and excluded from the
+        formal model's scaling anchors, aggregate totals, and gradient, so that a
+        micro-batch contaminated with an alarm chamber feeds the model exactly the
+        same signal it would have if only the good chambers had been submitted.
+        The quarantine verdict itself is still persisted for release reconciliation.
+        """
         live_epoch = self.ledger.current_active_epoch()
         exp_ep = live_epoch if expected_epoch is None else int(expected_epoch)
         form_rev = formulation_rev or self.drift.state.formulation_rev
@@ -129,19 +141,64 @@ class VacuumDegasPipeline:
         batch_agg = self.reducer.reduce_records(intake_rep.accepted)
         payload_digest = self._batch_payload_digest(batch_agg, form_rev, cutoff)
 
+        # Stateless leak screen over this micro-batch on its own; then re-screen on
+        # the running merged view so a leak that only surfaces across batches is
+        # also excluded from the formal model in the epoch it becomes visible.
+        # Common case (no alarm) reuses the single canonical reduction; a targeted
+        # re-reduction only happens when a bay is actually excluded.
+        batch_leaks = self.drift.detect_leaks(batch_agg, form_rev)
+        batch_quarantined = frozenset(
+            () if batch_leaks is None else batch_leaks.quarantined_chambers
+        )
+        screened_agg = (
+            self.reducer.reduce_records(
+                rec for rec in intake_rep.accepted if rec.chamber_bay not in batch_quarantined
+            )
+            if batch_quarantined
+            else batch_agg
+        )
+        merged_view = self.reducer.merge_aggregates([self._active_aggregate, screened_agg])
+        merged_leaks = self.drift.detect_leaks(merged_view, form_rev)
+        merged_quarantined = frozenset(
+            () if merged_leaks is None else merged_leaks.quarantined_chambers
+        )
+        cumulative_quarantined = tuple(
+            sorted(
+                merged_quarantined
+                | batch_quarantined
+                | set(self.drift.state.quarantined_chambers)
+            )
+        )
+        excluded_bays = frozenset(cumulative_quarantined)
+        if excluded_bays == batch_quarantined:
+            formal_accepted = (
+                tuple(
+                    rec for rec in intake_rep.accepted if rec.chamber_bay not in excluded_bays
+                )
+                if excluded_bays
+                else intake_rep.accepted
+            )
+            formal_agg = screened_agg
+        else:
+            formal_accepted = tuple(
+                rec for rec in intake_rep.accepted if rec.chamber_bay not in excluded_bays
+            )
+            formal_agg = self.reducer.reduce_records(formal_accepted)
+
         prior_snapshot = self.ledger.get_epoch_snapshot(live_epoch)
         next_epoch = live_epoch + 1
-        batch_profile = self.norm.fit_profile(intake_rep.accepted, epoch_id=next_epoch)
+        batch_profile = self.norm.fit_profile(formal_accepted, epoch_id=next_epoch)
         merged_profile = self.norm.merge_profiles(
             self.norm.active_profile, batch_profile, epoch_id=next_epoch
         )
-        merged_agg = self.reducer.merge_aggregates([self._active_aggregate, batch_agg])
+        merged_agg = self.reducer.merge_aggregates([self._active_aggregate, formal_agg])
         drift_assess = self.drift.assess_aggregate(
             merged_agg, epoch_id=next_epoch, formulation_rev=form_rev
         )
+        self.drift.record_quarantine(next_epoch, cumulative_quarantined)
 
         std_records = self.norm.standardize_records(
-            intake_rep.accepted, profile=merged_profile
+            formal_accepted, profile=merged_profile
         )
         self.grad.stage_micro_batch(
             std_records,
@@ -153,6 +210,15 @@ class VacuumDegasPipeline:
             expected_epoch=self.grad.active_epoch, next_epoch=next_epoch
         )
 
+        release_verdict = self._build_release_verdict(
+            epoch_id=next_epoch,
+            formulation_rev=form_rev,
+            batch_key=batch_key,
+            accepted_count=len(formal_accepted),
+            submitted_count=len(intake_rep.accepted),
+            quarantined_chambers=cumulative_quarantined,
+        )
+        self.drift.record_release_verdict(release_verdict)
         next_snapshot = EpochSnapshot(
             epoch_id=next_epoch,
             formulation_rev=form_rev,
@@ -192,11 +258,62 @@ class VacuumDegasPipeline:
             "batch_key": outcome.batch_key,
             "epoch_id": outcome.epoch_id,
             "payload_digest": outcome.payload_digest,
-            "accepted_count": len(intake_rep.accepted),
+            "accepted_count": len(formal_accepted),
             "rejected_count": len(intake_rep.rejected),
-            "quarantined_chambers": list(drift_assess.quarantined_chambers),
+            "quarantined_chambers": list(cumulative_quarantined),
+            "excluded_from_model": [
+                bay for bay in excluded_bays if bay not in cumulative_quarantined
+            ],
+            "release_verdict": release_verdict,
             "mean_huber_loss": str(step_rep.mean_huber_loss),
             "weights": step_rep.updated_weights.to_dict(),
+        }
+
+    def _build_release_verdict(
+        self,
+        epoch_id: int,
+        formulation_rev: str,
+        batch_key: str,
+        accepted_count: int,
+        submitted_count: int,
+        quarantined_chambers: Sequence[str],
+    ) -> Dict[str, object]:
+        """Decide whether this batch may release, and record the reason.
+
+        A batch holding only a handful of good chambers cannot be trusted for
+        release, but silently discarding the whole lot stalls delivery. The
+        verdict therefore releases the good chambers, holds the quarantined bays
+        for rework, and fails closed (``hold_all``) when the surviving good
+        sample count is below the configured minimum.
+        """
+        threshold = self.drift.config.min_release_samples
+        good_count = accepted_count
+        if good_count <= 0:
+            decision = "hold_all"
+            reason = "no_good_chambers_after_quarantine"
+        elif good_count < threshold:
+            decision = "hold_all"
+            reason = f"good_sample_count={good_count} below_min_release_samples={threshold}"
+        elif quarantined_chambers:
+            decision = "release_good_hold_quarantined"
+            reason = (
+                f"released {good_count}/{submitted_count} good samples; "
+                f"quarantined {list(quarantined_chambers)} held for rework"
+            )
+        else:
+            decision = "release_all"
+            reason = f"released all {good_count} submitted samples"
+        return {
+            "epoch_id": epoch_id,
+            "formulation_rev": formulation_rev,
+            "batch_key": batch_key,
+            "decision": decision,
+            "reason": reason,
+            "released_count": good_count if decision != "hold_all" else 0,
+            "submitted_count": submitted_count,
+            "good_sample_count": good_count,
+            "min_release_samples": threshold,
+            "quarantined_chambers": list(quarantined_chambers),
         }
 
     def retract_chamber_batch(
@@ -231,6 +348,7 @@ class VacuumDegasPipeline:
             "fence_generation": self.grad.fence_generation,
             "active_formulation_rev": self.drift.state.formulation_rev,
             "quarantined_chambers": list(self.drift.state.quarantined_chambers),
+            "release_verdict": dict(self.drift.state.release_verdict),
             "restored_weights": self.grad.weights.to_dict(),
         }
 
@@ -248,6 +366,7 @@ class VacuumDegasPipeline:
             "quantized_means": self.reducer.quantize_means(self._active_aggregate),
             "weights": self.grad.weights.to_dict(),
             "quarantined_chambers": list(self.drift.state.quarantined_chambers),
+            "release_verdict": dict(self.drift.state.release_verdict),
             "commits": [
                 {
                     "batch_key": c.batch_key,

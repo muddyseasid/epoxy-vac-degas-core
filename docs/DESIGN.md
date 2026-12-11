@@ -24,7 +24,10 @@ Raw chamber pressure and viscosity readings frequently exhibit large baseline of
 `potting_shard_sum` converts each record into a `Decimal(prec=34)` leaf node and merges nodes in a balanced pairwise binary tree. A commutative 256-bit modular checksum (`mod 2^256`) accompanies the sums so multiset identity is invariant to arrival order and tree shape, while remaining exactly invertible when late chamber telemetry is retracted.
 
 ### 2.4 Huber Micro-Batch Stepping and Seal-Leak Fencing
-`degas_grad_step` accumulates Huber-loss gradients across micro-batches in `Decimal(prec=34)` before dividing by total effective chamber weight, applying L2 norm clipping and vacuum-stage learning-rate decay. `pinhole_drift_fence` scores chamber bays via peer median/MAD deviation and absolute pressure-leak thresholds, computes normalized chamber weights via max-shifted exponentials clamped against underflow, and quarantines leaking bays with weight `0.0`.
+`degas_grad_step` accumulates Huber-loss gradients across micro-batches in `Decimal(prec=34)` before dividing by total effective chamber weight, applying L2 norm clipping and vacuum-stage learning-rate decay. `pinhole_drift_fence` scores chamber bays via peer median/MAD deviation and peer-relative pressure-leak thresholds (a bay's pressure mean above the peer median by more than `max_pressure_leak_pa`), computes normalized chamber weights via max-shifted exponentials clamped against underflow, and quarantines leaking bays with weight `0.0`. Judging leaks relative to the peer median keeps a uniform pressure-baseline lift from quarantining every healthy chamber.
+
+### 2.5 Pre-Fit Alarm Isolation
+`pipeline.commit_batch` screens a micro-batch with the stateless `detect_leaks` before any statistical fit. Leaking bays are removed from the formal model's scaling anchors, aggregate totals, and Huber gradient; the quarantine verdict is persisted through `record_quarantine`, but the barycentric statistics see only good chambers. A batch containing an alarm chamber therefore yields exactly the model that the good chambers alone would produce. The commit returns a `release_verdict` (`release_all`, `release_good_hold_quarantined`, or `hold_all`) with its reason so sparse good samples fail closed instead of silently stalling delivery.
 
 ## 3. Transactional Persistence and Coordinated Rollback
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Dict, Tuple
 
@@ -22,6 +22,7 @@ class DriftFenceConfig:
     max_pressure_leak_pa: Decimal = Decimal("850.0")
     default_formulation_rev: str = "epx-v1"
     softmax_temperature: Decimal = Decimal("1.0")
+    min_release_samples: int = 8
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,7 @@ class DriftFenceState:
     quarantined_chambers: Tuple[str, ...]
     baseline_void_ppm: Decimal
     chamber_weights: Dict[str, Decimal]
+    release_verdict: Dict[str, object] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, object]:
         """Serialize drift-gate state for SQLite persistence."""
@@ -44,6 +46,7 @@ class DriftFenceState:
             "chamber_weights": {
                 k: str(v) for k, v in sorted(self.chamber_weights.items())
             },
+            "release_verdict": dict(self.release_verdict),
         }
 
     @classmethod
@@ -56,12 +59,15 @@ class DriftFenceState:
             str(k): Decimal(str(v))
             for k, v in (w_raw.items() if isinstance(w_raw, dict) else [])
         }
+        v_raw = raw.get("release_verdict", {})
+        verdict = {str(k): v for k, v in v_raw.items()} if isinstance(v_raw, dict) else {}
         return cls(
             epoch_id=int(raw.get("epoch_id", 0)),
             formulation_rev=str(raw.get("formulation_rev", "epx-v1")),
             quarantined_chambers=quarantined,
             baseline_void_ppm=Decimal(str(raw.get("baseline_void_ppm", "0"))),
             chamber_weights=weights,
+            release_verdict=verdict,
         )
 
 

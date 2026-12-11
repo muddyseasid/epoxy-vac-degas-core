@@ -10,12 +10,16 @@ This specification defines the functional, numerical, persistence, and interface
 3. **Zero-Variance and Empty Guards**: Constant-value features and empty chamber inputs must produce finite `0` z-scores and `valid=False` profiles without raising arithmetic errors.
 4. **Extreme Score Stability**: Chamber weighting scores spanning `[-10000, +10000]` must produce finite weights in `[0, 1]` summing to `1.0`.
 5. **Causal Window Isolation**: Any sample with `cycle_ts_ms > cutoff_ts_ms` must be rejected prior to statistical fitting and aggregation.
+6. **Alarm-Chamber Model Isolation**: A commit that mixes an alarmed (leak-quarantined) chamber with good chambers must produce model weights, mean Huber loss, aggregate means, and multiset checksum identical to a commit of the good chambers alone. The quarantine verdict is still recorded.
+7. **Baseline-Shift Alignment**: Under a constant pressure-baseline lift, successive batched estimates (weights, loss, z-scores, non-pressure means) and quarantine verdicts must remain identical; pressure-leak detection is judged relative to the peer-bay median, never against an absolute Pa value.
 
 ### 1.2 Persistence and Rollback Invariants
 1. **WAL Mode**: File-backed SQLite ledgers must run with `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, and `PRAGMA busy_timeout=5000`.
 2. **Optimistic Concurrency**: Concurrent or stale writes supplying `expected_epoch != live_epoch` must fail atomically with `EpochConflictError` (HTTP `409`).
 3. **Idempotent Batch Keys**: Exact `(batch_key, payload_digest)` replay returns `replayed=True`; mismatched digest for an existing `batch_key` fails with `BatchPayloadConflictError` (HTTP `409`).
 4. **Atomic Rollback Fencing**: `rollback_epoch(target_epoch)` must atomically mark epochs `> target_epoch` as `rolled_back`, wipe staged micro-batch gradient buffers, restore checkpoint weights, restore scaling anchors, and clear post-rollback drift quarantines.
+5. **Rollback Reconciliation**: After rollback, the restored epoch's release verdict and quarantine verdict must equal the target epoch checkpoint, so the production release decision and its justification are reproducible.
+6. **Release Verdict**: Every commit reports a `release_verdict` with `decision ∈ {release_all, release_good_hold_quarantined, hold_all}`, a human-readable `reason`, released/submitted/good sample counts, and the quarantined bays. Good sample counts below `min_release_samples` fail closed to `hold_all`.
 5. **Late Chamber Retraction**: Revoking a committed batch must subtract its exact aggregate delta such that the remaining checksum and quantized means equal a fresh reduction of the surviving batches.
 
 ## 2. Interface Contracts

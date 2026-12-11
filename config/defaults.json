@@ -10,5 +10,6 @@
   "leak_z_threshold": "3.0",
   "max_pressure_leak_pa": "850.0",
   "default_formulation_rev": "epx-v1",
+  "min_release_samples": 8,
   "sqlite_busy_timeout_ms": 5000
 }

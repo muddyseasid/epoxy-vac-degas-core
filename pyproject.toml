@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "epoxy-vac-degas"
+version = "1.0.0"
+description = "Deterministic micro-batch sharded aggregation, numerical alignment, and epoch rollback engine for epoxy vacuum potting degassing."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+epoxy-vac-degas = "epoxy_vac_degas.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,14 @@
+{
+  "num_shards": 4,
+  "decimal_precision": 34,
+  "quantize_scale": "0.000000000001",
+  "min_std_epsilon": "0.000000001",
+  "huber_delta": "1.5",
+  "base_learning_rate": "0.05",
+  "vacuum_stage_decay": "0.15",
+  "max_grad_norm": "2.0",
+  "leak_z_threshold": "3.0",
+  "max_pressure_leak_pa": "850.0",
+  "default_formulation_rev": "epx-v1",
+  "sqlite_busy_timeout_ms": 5000
+}
